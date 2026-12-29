@@ -1,0 +1,258 @@
+/// The D-Bus wire format: little-endian messages, and the few types this app sends and reads.
+namespace monitor.dbus
+
+@derive(Copy, Eq, Show)
+pub enum Bad { Truncated, BigEndian, TooLong, WrongType, NotText }
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Call, Reply, Error, Signal, Unknown }
+
+/// Largest message accepted. The bus allows 128 MiB; nothing this app asks for comes close.
+const MAX_MESSAGE: u64 = 1_048_576
+
+/// One received message. Header fields that were absent are empty.
+pub struct Msg {
+    pub kind: Kind = .Unknown
+    pub serial: u32 = 0
+    pub reply_to: u32 = 0
+    pub path: str = ""
+    pub iface: str = ""
+    pub member: str = ""
+    pub sender: str = ""
+    pub error: str = ""
+    pub sig: str = ""
+    pub body: Vec<u8> = []
+}
+
+/// One message to send. Empty header fields are left out.
+pub struct Out {
+    pub kind: Kind
+    pub reply_to: u32 = 0
+    pub path: str = ""
+    pub iface: str = ""
+    pub member: str = ""
+    pub dest: str = ""
+    pub error: str = ""
+    pub sig: str = ""
+    pub body: std.bytes.Bytes
+}
+
+pub fn call(dest: str, path: str, iface: str, member: str) -> Out {
+    Out {
+        kind: .Call, dest: dest.clone(), path: path.clone(), iface: iface.clone()
+        member: member.clone(), body: std.bytes.Bytes.new()
+    }
+}
+
+pub fn signal(path: str, iface: str, member: str) -> Out {
+    Out {
+        kind: .Signal, path: path.clone(), iface: iface.clone()
+        member: member.clone(), body: std.bytes.Bytes.new()
+    }
+}
+
+pub fn reply(to: Msg) -> Out {
+    Out { kind: .Reply, reply_to: to.serial, dest: to.sender.clone(), body: std.bytes.Bytes.new() }
+}
+
+pub fn refuse(to: Msg, name: str) -> Out {
+    Out {
+        kind: .Error, reply_to: to.serial, dest: to.sender.clone()
+        error: name.clone(), body: std.bytes.Bytes.new()
+    }
+}
+
+// Writing
+
+pub fn align(mut b: std.bytes.Bytes, n: u64) {
+    while b.len() % n != 0 { b.push_byte(0) }
+}
+
+pub fn put_u32(mut b: std.bytes.Bytes, v: u32) {
+    align(mut b, 4)
+    b.push_u32_le(v)
+}
+
+pub fn put_i32(mut b: std.bytes.Bytes, v: i32) { put_u32(mut b, v.to_u32()) }
+
+pub fn put_bool(mut b: std.bytes.Bytes, v: bool) { put_u32(mut b, if v { 1 } else { 0 }) }
+
+/// A string or an object path.
+pub fn put_str(mut b: std.bytes.Bytes, s: str) {
+    put_u32(mut b, s.len().to_u32())
+    b.push_str(s)
+    b.push_byte(0)
+}
+
+pub fn put_sig(mut b: std.bytes.Bytes, s: str) {
+    b.push_byte(s.len().to_u8())
+    b.push_str(s)
+    b.push_byte(0)
+}
+
+/// Where an open array's length goes and where its items start.
+@derive(Copy)
+pub struct ArrayMark { len_at: u64, start: u64 }
+
+/// Starts an array whose items align to `item_align` (8 for structs and dict entries).
+pub fn open_array(mut b: std.bytes.Bytes, item_align: u64) -> ArrayMark {
+    put_u32(mut b, 0)
+    let len_at = b.len() - 4
+    align(mut b, item_align)
+    ArrayMark { len_at, start: b.len() }
+}
+
+pub fn close_array(mut b: std.bytes.Bytes, m: ArrayMark) {
+    let n = b.len() - m.start
+    b.put_u32_le(m.len_at, n.to_u32())
+}
+
+/// The key of a string-to-variant dict entry, and its value's type. The value follows.
+pub fn put_key(mut b: std.bytes.Bytes, key: str, sig: str) {
+    align(mut b, 8)
+    put_str(mut b, key)
+    put_sig(mut b, sig)
+}
+
+priv fn kind_byte(k: Kind) -> u8 {
+    match k { .Unknown => 0, .Call => 1, .Reply => 2, .Error => 3, .Signal => 4 }
+}
+
+priv fn put_field(mut b: std.bytes.Bytes, code: u8, sig: str, text: str) {
+    if text.is_empty() { return }
+    align(mut b, 8)
+    b.push_byte(code)
+    put_sig(mut b, sig)
+    if sig == "g" { put_sig(mut b, text) } else { put_str(mut b, text) }
+}
+
+pub fn encode(m: Out, serial: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(256 + m.body.len())
+    b.push_byte(0x6c)
+    b.push_byte(kind_byte(m.kind))
+    // Flag 1: no reply wanted.
+    b.push_byte(if m.kind is .Call { 0 } else { 1 })
+    b.push_byte(1)
+    put_u32(mut b, m.body.len().to_u32())
+    put_u32(mut b, serial)
+    let fields = open_array(mut b, 8)
+    put_field(mut b, 1, "o", m.path)
+    put_field(mut b, 2, "s", m.iface)
+    put_field(mut b, 3, "s", m.member)
+    put_field(mut b, 4, "s", m.error)
+    if m.reply_to != 0 {
+        align(mut b, 8)
+        b.push_byte(5)
+        put_sig(mut b, "u")
+        put_u32(mut b, m.reply_to)
+    }
+    put_field(mut b, 6, "s", m.dest)
+    put_field(mut b, 8, "g", m.sig)
+    close_array(mut b, fields)
+    align(mut b, 8)
+    b.push_bytes(m.body.view_of())
+    b
+}
+
+// Reading
+
+/// Walks a message body. Every read checks the length first.
+pub struct Reader {
+    data: Vec<u8>
+    at: u64 = 0
+}
+
+pub fn Reader.new(data: [u8]) -> Reader { Reader { data: data.to_vec() } }
+
+pub fn Reader.align(mut r: Reader, n: u64) { while r.at % n != 0 { r.at += 1 } }
+
+priv fn need(r: Reader, n: u64) fails { Bad } {
+    if r.at > r.data.len() || r.data.len() - r.at < n { fail .Truncated }
+}
+
+pub fn Reader.byte(mut r: Reader) -> u8 fails { Bad } {
+    need(r, 1)?
+    let v = r.data[r.at]
+    r.at += 1
+    v
+}
+
+pub fn Reader.u32(mut r: Reader) -> u32 fails { Bad } {
+    r.align(4)
+    need(r, 4)?
+    let v: u32 = 0
+    for i in 0..4u64 { v = v | (r.data[r.at + i].to_u32() << (i * 8).to_u32()) }
+    r.at += 4
+    v
+}
+
+pub fn Reader.i32(mut r: Reader) -> i32 fails { Bad } { r.u32()?.to_i32() }
+
+priv fn take_text(mut r: Reader, n: u64) -> str fails { Bad } {
+    need(r, n)?
+    // The byte after the text is its NUL.
+    if r.data.len() - r.at == n { fail .Truncated }
+    let text = std.text.from_utf8_slice(r.data.view_of()[r.at .. r.at + n]) catch {
+        std.Malformed { .. } => fail .NotText
+    }
+    r.at += n + 1
+    text
+}
+
+pub fn Reader.text(mut r: Reader) -> str fails { Bad } {
+    let n = r.u32()?.to_u64()
+    take_text(mut r, n)?
+}
+
+pub fn Reader.sig(mut r: Reader) -> str fails { Bad } {
+    let n = r.byte()?.to_u64()
+    take_text(mut r, n)?
+}
+
+priv fn u32_at(b: std.bytes.Bytes, at: u64) -> u32 {
+    let v: u32 = 0
+    for i in 0..4u64 { v = v | (b.byte(at + i).to_u32() << (i * 8).to_u32()) }
+    v
+}
+
+/// Takes the first whole message out of `inbox`, or `.None` until more bytes arrive.
+pub fn take_message(mut inbox: std.bytes.Bytes) -> Option<Msg> fails { Bad } {
+    if inbox.len() < 16 { return .None }
+    if inbox.byte(0) != 0x6c { fail .BigEndian }
+    let body_len = u32_at(inbox, 4).to_u64()
+    let fields_len = u32_at(inbox, 12).to_u64()
+    if body_len > MAX_MESSAGE || fields_len > MAX_MESSAGE { fail .TooLong }
+    let body_at = (16 + fields_len + 7) / 8 * 8
+    let total = body_at + body_len
+    if inbox.len() < total { return .None }
+
+    let m = Msg {
+        kind: match inbox.byte(1) { 1 => .Call, 2 => .Reply, 3 => .Error, 4 => .Signal, _ => .Unknown }
+        serial: u32_at(inbox, 8)
+        body: inbox.view_range(body_at, total).to_vec()
+    }
+    let r = Reader { data: inbox.view_range(0, 16 + fields_len).to_vec(), at: 16 }
+    inbox.consume(total)
+    while r.at < r.data.len() {
+        r.align(8)
+        let code = r.byte()?
+        let sig = r.sig()?
+        match sig {
+            "u" => { let v = r.u32()?; if code == 5 { m.reply_to = v } }
+            "g" => { let v = r.sig()?; if code == 8 { m.sig = v } }
+            "s" | "o" => {
+                let v = r.text()?
+                match code {
+                    1 => m.path = v
+                    2 => m.iface = v
+                    3 => m.member = v
+                    4 => m.error = v
+                    7 => m.sender = v
+                    _ => {}
+                }
+            }
+            _ => fail .WrongType
+        }
+    }
+    .Some(m)
+}

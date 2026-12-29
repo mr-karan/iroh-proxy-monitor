@@ -1,0 +1,165 @@
+/// COSMIC's colours, read from its theme files so the dropdown matches the desktop.
+namespace monitor.panel
+
+/// Every colour is 0xRRGGBB.
+@derive(Copy, Eq, Show)
+pub struct Palette {
+    pub dark: bool
+    pub back: u32
+    pub card: u32
+    pub line: u32
+    pub ink: u32
+    pub soft: u32
+    pub button: u32
+    pub button_hover: u32
+    pub button_down: u32
+    pub accent: u32
+    pub accent_hover: u32
+    pub accent_down: u32
+    pub on_accent: u32
+    pub good: u32
+    pub warn: u32
+    pub bad: u32
+}
+
+/// COSMIC's stock dark and light themes.
+pub fn Palette.stock(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            dark, back: 0x1b1b1b, card: 0x2e2e2e, line: 0x444444, ink: 0xe7e7e7, soft: 0xaaaaaa
+            button: 0x3c3c3c, button_hover: 0x383838, button_down: 0x252525
+            accent: 0x63d0df, accent_hover: 0x63bac6, accent_down: 0x3c737a, on_accent: 0x000000
+            good: 0x92cf9c, warn: 0xf7e062, bad: 0xfda1a0
+        }
+    } else {
+        Palette {
+            dark, back: 0xd7d7d7, card: 0xf5f5f5, line: 0xb0b0b0, ink: 0x121212, soft: 0x4d4d4d
+            button: 0xc3c3c3, button_hover: 0xa4a4a4, button_down: 0x929292
+            accent: 0x00525a, accent_hover: 0x14555c, accent_down: 0x5f888c, on_accent: 0xffffff
+            good: 0x185529, warn: 0x534800, bad: 0x782929
+        }
+    }
+}
+
+/// Mixes two colours. `t` is how much of `over` shows.
+pub fn mix(under: u32, over: u32, t: f32) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] {
+        let a = ((under >> shift) & 0xff).to_f32()
+        let b = ((over >> shift) & 0xff).to_f32()
+        out = out | ((a + (b - a) * t + 0.5).to_u32() << shift)
+    }
+    out
+}
+
+// Theme files are RON: `( base: ( red: 0.1, green: 0.1, blue: 0.1, alpha: 1.0, ), .. )`.
+
+priv fn is_name(b: u8) -> bool { b == 0x5f || (b >= 0x61 && b <= 0x7a) || (b >= 0x30 && b <= 0x39) }
+
+/// Where the value of `key` starts inside the struct opened just before `from`.
+priv fn value_at(ron: str, from: u64, key: str) -> Option<u64> {
+    let depth = 0u64
+    let i = from
+    while i < ron.len() {
+        let b = ron.byte(i)
+        if b == 0x28 { depth += 1 }
+        if b == 0x29 { if depth == 0 { return .None }; depth -= 1 }
+        if depth == 0 && is_name(b) {
+            let start = i
+            while i < ron.len() && is_name(ron.byte(i)) { i += 1 }
+            if i < ron.len() && ron.byte(i) == 0x3a && ron[start..i] == key { return .Some(i + 1) }
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn part(ron: str, from: u64, name: str) -> Option<f32> {
+    let .Some(at) = value_at(ron, from, name) else { return .None }
+    let end = at
+    while end < ron.len() && ron.byte(end) != 0x2c && ron.byte(end) != 0x29 { end += 1 }
+    let v = std.num.parse_f64(ron[at..end].trim()) ?? -1.0
+    if v >= 0.0 && v <= 1.0 { .Some(v.to_f32()) } else { .None }
+}
+
+/// The colour at `path`, laid over `under` when it is see-through.
+pub fn color(ron: str, path: [str], under: u32) -> Option<u32> {
+    let at = 0u64
+    for i in 0..path.len() + 1 {
+        while at < ron.len() && ron.byte(at) != 0x28 { at += 1 }
+        at += 1
+        if i < path.len() { at = value_at(ron, at, path[i])? }
+    }
+    let red = (part(ron, at, "red")? * 255.0 + 0.5).to_u32()
+    let green = (part(ron, at, "green")? * 255.0 + 0.5).to_u32()
+    let blue = (part(ron, at, "blue")? * 255.0 + 0.5).to_u32()
+    let alpha = part(ron, at, "alpha") ?? 1.0
+    .Some(mix(under, (red << 16) | (green << 8) | blue, alpha))
+}
+
+/// Folders that may hold COSMIC's settings, the user's own first.
+priv fn folders() -> Vec<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let out: Vec<str> = [std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"]
+    let shared = std.sys.Env.var_non_empty("XDG_DATA_DIRS") ?? "/run/current-system/sw/share:/usr/share"
+    for dir in shared.split(":") { out.push(dir.clone()) }
+    out
+}
+
+priv fn setting(dirs: [str], name: str) -> str needs { std.sys.Fs } {
+    for dir in dirs {
+        let text = std.sys.Fs.read_text("$dir/cosmic/$name") ?? ""
+        if !text.is_empty() { return text }
+    }
+    ""
+}
+
+/// The desktop's current colours. Anything missing keeps COSMIC's stock colour.
+pub fn Palette.load(force_dark: Option<bool>) -> Palette needs { std.sys.Env, std.sys.Fs } {
+    let dirs = folders()
+    let dark = force_dark ?? (setting(dirs, "com.system76.CosmicTheme.Mode/v1/is_dark").trim() != "false")
+    let theme = if dark { "com.system76.CosmicTheme.Dark/v1" } else { "com.system76.CosmicTheme.Light/v1" }
+    let p = Palette.stock(dark)
+    let ground = setting(dirs, "$theme/background")
+    p.back = color(ground, ["base"], 0) ?? p.back
+    p.card = color(ground, ["component", "base"], p.back) ?? p.card
+    p.line = color(ground, ["divider"], p.back) ?? p.line
+    p.ink = color(ground, ["on"], p.back) ?? p.ink
+    p.soft = mix(p.back, p.ink, 0.7)
+    let button = setting(dirs, "$theme/button")
+    p.button = color(button, ["base"], p.card) ?? p.button
+    p.button_hover = color(button, ["hover"], p.card) ?? p.button_hover
+    p.button_down = color(button, ["pressed"], p.card) ?? p.button_down
+    let accent = setting(dirs, "$theme/accent_button")
+    p.accent = color(accent, ["base"], p.card) ?? p.accent
+    p.accent_hover = color(accent, ["hover"], p.card) ?? p.accent_hover
+    p.accent_down = color(accent, ["pressed"], p.card) ?? p.accent_down
+    p.on_accent = color(accent, ["on"], p.accent) ?? p.on_accent
+    p.good = color(setting(dirs, "$theme/success"), ["base"], p.back) ?? p.good
+    p.warn = color(setting(dirs, "$theme/warning"), ["base"], p.back) ?? p.warn
+    p.bad = color(setting(dirs, "$theme/destructive"), ["base"], p.back) ?? p.bad
+    if !dark {
+        // COSMIC darkens these for text. As lines and bars they need more colour to tell apart.
+        p.good = mix(p.good, 0x1fae4b, 0.5)
+        p.warn = mix(p.warn, 0xffad00, 0.65)
+        p.bad = mix(p.bad, 0xff3030, 0.5)
+    }
+    p
+}
+
+/// The font the desktop uses for its own windows.
+pub fn font_family() -> str needs { std.sys.Env, std.sys.Fs } {
+    quoted(setting(folders(), "com.system76.CosmicTk/v1/interface_font"), "family") ?? "Open Sans"
+}
+
+/// The text of `key: "text"` in a RON struct.
+pub fn quoted(ron: str, key: str) -> Option<str> {
+    let at = 0u64
+    while at < ron.len() && ron.byte(at) != 0x28 { at += 1 }
+    let from = value_at(ron, at + 1, key)?
+    while from < ron.len() && ron.byte(from) != 0x22 { from += 1 }
+    let end = from + 1
+    while end < ron.len() && ron.byte(end) != 0x22 { end += 1 }
+    if end >= ron.len() { .None } else { .Some(ron[from + 1..end].clone()) }
+}

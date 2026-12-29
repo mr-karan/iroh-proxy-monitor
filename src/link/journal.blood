@@ -1,0 +1,60 @@
+/// Reads past connection changes out of iroh-proxy's journal.
+namespace monitor.link
+
+/// One line of `journalctl -o json`, or `.None` when it says nothing about the connection.
+pub fn from_journal(line: str) -> Option<Spell> {
+    let entry = std.json.decode<std.json.Value>(line) catch { _ => return .None }
+    let at = (text_of(entry, "__REALTIME_TIMESTAMP").parse_i64() ?? 0) / 1_000_000
+    if at <= 0 { return .None }
+    let message = without_colours(text_of(entry, "MESSAGE"))
+    if message.contains("shutting down iroh-proxy client") { return .Some(Spell { at, link: .Stopped }) }
+    if message.contains("iroh-proxy client running") || message.contains("QUIC connection to server closed")
+        || message.contains("cached QUIC connection failed idle ping probe") {
+        return .Some(Spell { at, link: .Down })
+    }
+    if !message.contains("selected path changed") { return .None }
+    let link: Link = match field(message, "path") { "direct" => .Direct, "relay" => .Relay, _ => return .None }
+    .Some(Spell { at, link, ms: number(field(message, "rtt_ms")) })
+}
+
+/// A journal field as text. The journal writes text with colour codes as a list of bytes.
+priv fn text_of(entry: std.json.Value, key: str) -> str {
+    let value = entry.get(key) ?? std.json.Value.Null
+    match value {
+        .Str { value: text } => text.clone()
+        .List { .. } => {
+            let bytes: Vec<u8> = []
+            let i = 0u64
+            while (try value.at(i)) is .Ok(.Number { value: n }) {
+                bytes.push((n.text.parse_i64() ?? 0).to_u8())
+                i += 1
+            }
+            std.text.from_utf8_lossy(bytes)
+        }
+        _ => ""
+    }
+}
+
+/// Drops terminal colour codes: ESC, `[`, digits and `;`, then `m`.
+pub fn without_colours(text: str) -> str {
+    let out: Vec<u8> = []
+    let i = 0u64
+    while i < text.len() {
+        if text.byte(i) == 0x1b {
+            while i < text.len() && text.byte(i) != 0x6d { i += 1 }
+        } else {
+            out.push(text.byte(i))
+        }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The value of `name=value` in a log message.
+priv fn field(message: str, name: str) -> str {
+    let mark = "$name="
+    for part in message.split(" ") {
+        if part.starts_with(mark) { return part[mark.len()..].clone() }
+    }
+    ""
+}

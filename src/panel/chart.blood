@@ -1,0 +1,68 @@
+/// Turns history into what the chart draws.
+namespace monitor.panel
+
+@derive(Copy, Eq, Show)
+pub enum Range { Hour, Day, Week }
+
+pub fn Range.seconds(r: Range) -> i64 { match r { .Hour => 3_600, .Day => 86_400, .Week => 604_800 } }
+
+/// Columns the round trips are gathered into. An hour gets one a minute.
+pub fn Range.columns(r: Range) -> u64 { match r { .Hour => 60, .Day => 96, .Week => 84 } }
+
+/// The slowest sample in each of `n` equal columns from `from` to `to`.
+pub fn slowest(samples: [monitor.link.Sample], from: i64, to: i64, n: u64) -> Vec<Option<monitor.link.Sample>> {
+    let out: Vec<Option<monitor.link.Sample>> = []
+    for _ in 0..n { out.push(.None) }
+    for s in samples {
+        if s.at <= from || s.at > to { continue }
+        let i = ((s.at - from - 1) * n.to_i64() / (to - from)).to_u64()
+        let best: u64 = if out[i] is .Some(b) { b.ms } else { 0 }
+        if out[i] is .None || s.ms > best { out[i] = .Some(s) }
+    }
+    out
+}
+
+priv fn weight(l: monitor.link.Link) -> u8 {
+    match l { .Off => 0, .Direct => 1, .Relay => 2, .Stopped => 3, .Down => 4 }
+}
+
+/// The worst state in each of `n` equal columns, so a short break still shows.
+pub fn worst(spells: [monitor.link.Spell], from: i64, to: i64, n: u64) -> Vec<monitor.link.Link> {
+    let out: Vec<monitor.link.Link> = []
+    for _ in 0..n { out.push(.Off) }
+    for i in 0..spells.len() {
+        let start = std.num.max(spells[i].at, from)
+        let end = if i + 1 < spells.len() { std.num.min(spells[i + 1].at, to) } else { to }
+        if end <= from || start >= to { continue }
+        let first = ((start - from) * n.to_i64() / (to - from)).to_u64()
+        let last = std.num.min(((std.num.max(end, start + 1) - from - 1) * n.to_i64() / (to - from)).to_u64(), n - 1)
+        for c in first..last + 1 { if weight(spells[i].link) > weight(out[c]) { out[c] = spells[i].link } }
+    }
+    out
+}
+
+/// How far up the chart a round trip sits, from 0 at 1 ms to 1 at 20 s, by powers of ten.
+pub fn height(ms: u64) -> f32 {
+    let v = std.num.clamp(ms.to_f64(), 1.0, 20_000.0)
+    (v.ln() / 20_000.0f64.ln()).to_f32()
+}
+
+// Words
+
+pub fn span(secs: u64) -> str {
+    let min = secs / 60
+    if secs < 60 { return "$secs s" }
+    if min < 60 { return "$min min" }
+    let (big, small, a, b) = if min < 1440 { (min / 60, min % 60, "h", "min") } else { (min / 1440, min / 60 % 24, "d", "h") }
+    if small == 0 { "$big $a" } else { "$big $a $small $b" }
+}
+
+pub fn round_trip(ms: u64) -> str {
+    if ms < 1000 { return "$ms ms" }
+    let tenths = (ms + 50) / 100
+    "${tenths / 10}.${tenths % 10} s"
+}
+
+pub fn connections(n: u64) -> str {
+    match n { 0 => "No open connections", 1 => "1 open connection", _ => "$n open connections" }
+}

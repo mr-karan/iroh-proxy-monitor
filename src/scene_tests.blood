@@ -1,0 +1,55 @@
+/// Clicks through the real dropdown, laid out without a screen.
+namespace monitor
+
+priv fn opened(scene: str) -> App {
+    let app = App { m: monitor.panel.Model { palette: monitor.panel.Palette.stock(true), now: 1_735_460_000 }, staged: true }
+    assert stage(mut app.m, scene, 10_000_000)
+    app
+}
+
+priv fn draw(a: App, mut v: ui.View<monitor.panel.Tap>) { monitor.panel.draw(a.m, mut v) }
+
+priv fn click(mut a: App, path: ui.Id) {
+    let w = ui.Scene.new<monitor.panel.Tap>(monitor.panel.WIDTH, monitor.panel.HEIGHT)
+    let shell = ui.FakeShell {}
+    let _ = w.step_outline_with(a, mut shell, ui.OutlineText {}, draw)
+    let .Some(r) = w.rect_of(path) else { assert false; return }
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    for ev in [ui.Input.Move { x, y }, ui.Input.Down { x, y }, ui.Input.Up { x, y }] {
+        w.input_with(mut a, ev, draw, { mut a, move tap, move cmds => a.tap(tap); cmds })
+        let _ = w.step_outline_with(a, mut shell, ui.OutlineText {}, draw)
+    }
+}
+
+test "restarting needs a second click" {
+    let a = opened("stuck")
+    click(mut a, ui.key("dropdown").child("action").child("ask"))
+    assert a.m.confirm && a.wish is .None
+    click(mut a, ui.key("dropdown").child("confirm").child("buttons").child("restart"))
+    assert !a.m.confirm && a.wish == .Some(monitor.panel.Tap.Restart)
+}
+
+test "cancelling the question restarts nothing" {
+    let a = opened("direct")
+    a.m.confirm = true
+    click(mut a, ui.key("dropdown").child("confirm").child("buttons").child("cancel"))
+    assert !a.m.confirm && a.wish is .None
+}
+
+test "a stopped proxy starts with one click" {
+    let a = opened("stopped")
+    click(mut a, ui.key("dropdown").child("action").child("start"))
+    assert a.wish == .Some(monitor.panel.Tap.Restart)
+}
+
+test "the chart range changes" {
+    let a = opened("direct")
+    click(mut a, ui.key("dropdown").child("chart").child("top").child("ranges").child("7 d"))
+    assert a.m.range is .Week
+}
+
+test "every scene is in the state it is named after" {
+    let phases = [monitor.link.Phase.Direct, .Relay, .Stuck, .StillStuck, .Down, .Stopped, .Direct]
+    for i in 0..SCENES.len() { assert opened(SCENES[i]).m.track.phase() == phases[i] }
+}

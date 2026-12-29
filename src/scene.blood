@@ -1,0 +1,44 @@
+/// Made-up connections, for looking at every state without breaking the real one.
+namespace monitor
+
+pub const SCENES: [str; 7] = ["direct", "relay", "stuck", "still", "down", "stopped", "long"]
+
+/// Fills `m` with a made-up past ending in the state called `name`. False when there is no such scene.
+pub fn stage(mut m: monitor.panel.Model, name: str, mono: u64) -> bool {
+    // Minutes ago, state, usual round trip.
+    let past: Vec<(i64, monitor.link.Link, u64)> = match name {
+        "direct" => [(4000, .Direct, 6), (107, .Relay, 1400), (102, .Direct, 6)]
+        "relay" => [(4000, .Direct, 6), (107, .Relay, 1400), (102, .Direct, 6), (0, .Relay, 480)]
+        "stuck" | "still" => [(4000, .Direct, 7), (32, .Relay, 480), (19, .Down, 0), (18, .Relay, 1400), (7, .Down, 0), (6, .Relay, 1400)]
+        "down" => [(4000, .Direct, 6), (231, .Relay, 1400), (226, .Direct, 6), (1, .Down, 0)]
+        "stopped" => [(4000, .Direct, 6), (4, .Stopped, 0)]
+        "long" => [
+            (9900, .Direct, 6), (8200, .Relay, 900), (8100, .Direct, 5), (6900, .Off, 0), (6400, .Direct, 8)
+            (4100, .Relay, 1300), (3860, .Down, 0), (3800, .Direct, 7), (2700, .Off, 0), (2100, .Direct, 12)
+            (900, .Relay, 420), (640, .Direct, 6), (90, .Down, 0), (80, .Direct, 6)
+        ]
+        _ => return false
+    }
+    let seed = 7u64
+    for i in 0..past.len() {
+        let (ago, link, ms) = past[i]
+        let until = if i + 1 < past.len() { past[i + 1].0 } else { 0 }
+        let _ = m.history.add(monitor.link.Spell {
+            at: m.now - ago * 60 - 8, link, ms: if ms > 0 { .Some(ms) } else { .None }
+        })
+        if ms == 0 { continue }
+        for minute in 0..ago - until {
+            seed = seed * 16_807 % 2_147_483_647
+            let wobble = if link is .Relay { 60 + seed % 160 } else { 85 + seed % 40 }
+            m.history.samples.push(monitor.link.Sample { at: m.now - (ago - minute) * 60, ms: ms * wobble / 100 })
+        }
+    }
+    let last = past[past.len() - 1]
+    let (relay, reconnects, here) = m.history.standing(m.now)
+    m.track = monitor.link.Track.resume(last.1, here.to_u64() * 1000, relay.to_u64() * 1000, reconnects, mono)
+    if name == "still" { m.track.restart = .Tried }
+    m.rtt_ms = if last.2 > 0 { .Some(last.2) } else { .None }
+    m.open = if last.1 is .Stopped { 0 } else { 4 }
+    m.trouble = if last.1 is .Down { .TimedOut } else { .None }
+    true
+}

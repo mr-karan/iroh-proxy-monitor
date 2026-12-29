@@ -1,0 +1,143 @@
+namespace monitor.link
+
+// Status
+
+test "a direct line gives the route, round trip and open connections" {
+    let r = Reading.parse(r#"{"connected":true,"server_id":"x","path_kind":"direct","rtt_ms":7,"active_streams":4,"total_streams":9,"tx_bytes":1,"rx_bytes":2,"uptime_secs":3,"last_error":null}"#)?
+    assert r == Reading { link: .Some(.Direct), rtt_ms: .Some(7), open: 4 }
+}
+
+test "a lost connection says why without repeating the error" {
+    let timed = Reading.parse(r#"{"connected":false,"path_kind":"disconnected","rtt_ms":null,"last_error":"connect timed out"}"#)?
+    assert timed.link == .Some(.Down) && timed.trouble is .TimedOut
+    let failed = Reading.parse(r#"{"connected":false,"path_kind":"disconnected","last_error":"connect failed: no route"}"#)?
+    assert failed.trouble is .Failed
+}
+
+test "connected with no path yet is not a route" {
+    assert Reading.parse(r#"{"connected":true,"path_kind":"unknown"}"#)?.link is .None
+}
+
+test "half a line is refused" {
+    assert (try Reading.parse(r#"{"connected":tr"#)) is .Err(_)
+}
+
+// Stuck
+
+priv fn run(mut t: Track, link: Link, from: u64, to: u64) -> Vec<News> {
+    let out: Vec<News> = []
+    for s in from..to {
+        let news = t.see(link, s * 1000)
+        if !(news is .None) { out.push(news) }
+    }
+    out
+}
+
+test "a short stop on the relay is not stuck" {
+    let t = Track {}
+    assert run(mut t, .Relay, 1, 50).is_empty()
+    assert t.phase() is .Relay && t.seconds() == 48
+    assert run(mut t, .Direct, 50, 60).is_empty()
+    assert t.phase() is .Direct && t.relay_ms == 0
+}
+
+test "over a minute on the relay is stuck and said once" {
+    let t = Track {}
+    let news = run(mut t, .Relay, 1, 200)
+    assert news == [News.Stuck]
+    assert t.phase() is .Stuck
+}
+
+test "reconnecting does not reset the clock and being down does not count" {
+    let t = Track {}
+    assert run(mut t, .Relay, 0, 41).is_empty()
+    assert run(mut t, .Down, 41, 400).is_empty()
+    assert t.phase() is .Down && t.relay_ms == 41_000
+    assert run(mut t, .Relay, 400, 415).is_empty()
+    assert run(mut t, .Relay, 415, 430) == [News.Stuck]
+    assert t.reconnects == 1
+}
+
+test "a direct route after being stuck clears it and says so" {
+    let t = Track {}
+    let _ = run(mut t, .Relay, 0, 100)
+    assert run(mut t, .Direct, 100, 110) == [News.Direct]
+    assert !t.is_stuck()
+}
+
+test "a restart that does not help is said once and stays until a direct route" {
+    let t = Track {}
+    let _ = run(mut t, .Relay, 0, 100)
+    t.restarted(100_000)
+    assert t.phase() is .Restarting
+    let _ = run(mut t, .Stopped, 101, 103)
+    assert t.phase() is .Restarting
+    assert run(mut t, .Relay, 103, 160).is_empty()
+    assert t.phase() is .Relay
+    assert run(mut t, .Relay, 160, 300) == [News.StillStuck]
+    assert t.phase() is .StillStuck
+    let _ = run(mut t, .Direct, 300, 301)
+    assert t.phase() is .Direct && t.restart is .None
+}
+
+test "a restart that never comes back stops counting as restarting" {
+    let t = Track {}
+    let _ = t.see(.Relay, 0)
+    t.restarted(1_000)
+    let _ = run(mut t, .Stopped, 2, 30)
+    assert t.phase() is .Stopped
+}
+
+// History
+
+test "history survives being written and read" {
+    let h = History {}
+    assert h.add(Spell { at: 100, link: .Direct, ms: .Some(7) })
+    assert !h.add(Spell { at: 110, link: .Direct })
+    assert h.add(Spell { at: 200, link: .Relay, ms: .Some(480) })
+    assert h.add(Spell { at: 230, link: .Stopped })
+    h.samples.push(Sample { at: 160, ms: 9 })
+    let back = History.parse("${h.text()}relay 24")
+    assert back.spells == h.spells && back.samples == h.samples
+}
+
+test "sleep leaves a gap and then the same state" {
+    let h = History {}
+    let _ = h.add(Spell { at: 100, link: .Relay, ms: .Some(480) })
+    h.gap(200, 900)
+    assert [s.link for s in h.spells] == [Link.Relay, Link.Off, Link.Relay]
+    assert h.standing(1000) == (200, 1, 100)
+}
+
+test "trimming keeps the spell that was already running" {
+    let h = History {}
+    for i in 0..4i64 { let _ = h.add(Spell { at: 100 + i * 100, link: if i % 2 == 0 { .Direct } else { .Relay } }) }
+    h.samples = [Sample { at: 100, ms: 1 }, Sample { at: 350, ms: 2 }]
+    h.trim(KEEP_SECS + 320)
+    assert [s.at for s in h.spells] == [300, 400]
+    assert h.samples.len() == 1
+}
+
+test "any text reads as some history" (seed: u64, mut t: std.Tape) {
+    let text = ""
+    let words = ["direct", "relay", "ms", "off", " ", "\n", "-", "9", "99999999999999999999", "x"]
+    for _ in 0..t.pick(60) { text.push(words[t.pick(words.len())]) }
+    let _ = History.parse(text)
+    assert true
+}
+
+// Journal
+
+test "a path change in the journal is read with its colours" {
+    let plain = r#"{"__REALTIME_TIMESTAMP":"1735460000123456","MESSAGE":"INFO selected path changed side=client path=relay rtt_ms=1350"}"#
+    assert from_journal(plain) == .Some(Spell { at: 1735460000, link: .Relay, ms: .Some(1350) })
+    assert without_colours("\u{1b}[32mINFO\u{1b}[0m path\u{1b}[2m=\u{1b}[0mdirect") == "INFO path=direct"
+    // "path" with a colour code, as the bytes the journal sends.
+    let bytes = r#"{"__REALTIME_TIMESTAMP":"5000000","MESSAGE":[27,91,50,109,115,104,117,116,116,105,110,103,32,100,111,119,110,32,105,114,111,104,45,112,114,111,120,121,32,99,108,105,101,110,116]}"#
+    assert from_journal(bytes) == .Some(Spell { at: 5, link: .Stopped })
+}
+
+test "other journal lines are ignored" {
+    assert from_journal(r#"{"__REALTIME_TIMESTAMP":"5000000","MESSAGE":"home is now relay"}"#) is .None
+    assert from_journal("-- No entries --") is .None
+}

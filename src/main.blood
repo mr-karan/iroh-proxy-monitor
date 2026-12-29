@@ -1,0 +1,116 @@
+namespace monitor
+
+const NAME: str = "local.IrohProxyMonitor"
+
+const HELP: str = "Shows whether iroh-proxy is direct, on the relay or down.
+
+  --open          Open the dropdown at once
+  --scene NAME    Show a made-up connection: direct, relay, stuck, still, down, stopped or long
+  --snap FILE     With --scene, save a picture of the dropdown and exit
+  --confirm       With --scene, show the restart question
+  --dark, --light Ignore the desktop's setting
+"
+
+struct Args {
+    scene: str = ""
+    snap: str = ""
+    open: bool = false
+    confirm: bool = false
+    dark: Option<bool> = .None
+}
+
+priv fn read_args(words: [str]) -> Option<Args> {
+    let out = Args {}
+    let i = 0u64
+    while i < words.len() {
+        let next: str = if i + 1 < words.len() { words[i + 1].clone() } else { "" }
+        match words[i] {
+            "--open" => out.open = true
+            "--confirm" => out.confirm = true
+            "--dark" => out.dark = .Some(true)
+            "--light" => out.dark = .Some(false)
+            "--scene" => { out.scene = next; i += 1 }
+            "--snap" => { out.snap = next; i += 1 }
+            _ => return .None
+        }
+        i += 1
+    }
+    if out.snap.is_empty() || !out.scene.is_empty() { .Some(out) } else { .None }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, ui.WindowHost, ui.WaylandHost } {
+        let words: Vec<str> = []
+        while std.sys.Env.arg(words.len()) is .Some(word) { words.push(word) }
+        let .Some(args) = read_args(words) else {
+            std.sys.Stdio.eprintln(HELP)
+            return 2
+        }
+        let home = std.sys.Env.var("HOME") ?? ""
+        let state = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "$home/.local/state"
+        let wall = std.sys.Clock.wall()
+        let app = App {
+            m: monitor.panel.Model {
+                palette: monitor.panel.Palette.load(args.dark), confirm: args.confirm
+                now: wall.ns / 1_000_000_000, zone: std.sys.Clock.zone_offset(wall) ?? 0
+            }
+            force_dark: args.dark
+            staged: !args.scene.is_empty()
+            socket: "${std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""}/iroh-proxy/status.sock"
+            file: "$state/iroh-proxy-monitor/history"
+        }
+        if app.staged && !stage(mut app.m, args.scene, awake_ms()) { std.sys.Stdio.eprintln(HELP); return 2 }
+        if !args.snap.is_empty() { return if snap(app.m, args.snap) { 0 } else { 1 } }
+        if !app.staged {
+            std.sys.Fs.make_dir_all("$state/iroh-proxy-monitor") catch { std.sys.IoError { .. } => {} }
+        }
+        run(mut app, args.open) catch {
+            monitor.dbus.Lost.NoAddress | monitor.dbus.Lost.Refused | monitor.dbus.Lost.Closed | monitor.dbus.Lost.Garbled => {
+                std.sys.Stdio.eprintln("Lost the session bus")
+                1
+            }
+        }
+    }
+}
+
+fn run(mut app: App, open: bool) -> u8
+    needs {
+        ui.WindowHost, ui.WaylandHost, std.os.Libc
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio
+    } fails { monitor.dbus.Lost }
+{
+    let bus = monitor.dbus.Bus.open(std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "")?
+    defer monitor.dbus.Bus.close(move bus)
+    if !app.staged {
+        if !bus.claim(NAME)? {
+            let _ = bus.ask(monitor.dbus.call(NAME, monitor.tray.ITEM_PATH, "org.kde.StatusNotifierItem", "Activate"))?
+            return 0
+        }
+        app.recall()
+    }
+    app.join(mut bus)?
+    if open && app.drop_down(mut bus)? { return 0 }
+    while true {
+        let ask = app.turn(mut bus, 60_000)?
+        if ask is .Quit { return 0 }
+        if ask is .Nothing || (ask is .Toggle && app.just_closed()) { continue }
+        app.m.confirm = ask is .Restart
+        if app.drop_down(mut bus)? { return 0 }
+    }
+    0
+}
+
+/// Draws the dropdown to a picture without opening a window.
+fn snap(m: monitor.panel.Model, path: str) -> bool needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
+    let (w, h) = (monitor.panel.WIDTH, monitor.panel.HEIGHT)
+    let sh = ui.Window.open(w, h, "iroh-proxy", .Dark, .Headless)
+    defer sh.close()
+    dress_fonts(mut sh)
+    let scene = ui.Scene.new<monitor.panel.Tap>(w, h)
+    for _ in 0..3u64 {
+        scene.invalidate()
+        let kind = scene.step_host_with(m, mut sh, monitor.panel.draw)
+        let _ = sh.present(mut scene, kind, false)
+    }
+    sh.screenshot(path)
+}

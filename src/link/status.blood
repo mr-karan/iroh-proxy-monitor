@@ -1,0 +1,69 @@
+/// What iroh-proxy says about its connection to the homelab.
+namespace monitor.link
+
+/// How the laptop reaches the homelab. `Off` means nobody was looking.
+@derive(Copy, Eq, Show)
+pub enum Link { Direct, Relay, Down, Stopped, Off }
+
+/// The parts of the status line this app uses. The line also names the server; that is never read.
+@derive(std.Json)
+struct Line {
+    connected: bool
+    path_kind: str
+    rtt_ms: Option<u64> = .None
+    active_streams: u64 = 0
+    last_error: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum Trouble { None, TimedOut, Failed }
+
+@derive(Copy, Eq, Show)
+pub struct Reading {
+    /// `.None` while connected with no path chosen yet.
+    pub link: Option<Link>
+    pub rtt_ms: Option<u64> = .None
+    pub open: u64 = 0
+    pub trouble: Trouble = .None
+}
+
+pub struct Unreadable {}
+
+/// No answer on the socket: iroh-proxy is not running.
+pub fn Reading.stopped() -> Reading { Reading { link: .Some(.Stopped) } }
+
+pub fn Reading.parse(text: str) -> Reading fails { Unreadable } {
+    let line = std.json.decode<Line>(text) catch { _ => fail Unreadable {} }
+    if !line.connected {
+        let trouble = match line.last_error {
+            .None => Trouble.None
+            .Some(e) => if e.contains("timed out") { Trouble.TimedOut } else { Trouble.Failed }
+        }
+        return Reading { link: .Some(.Down), open: line.active_streams, trouble }
+    }
+    let link: Option<Link> = match line.path_kind {
+        "direct" => .Some(.Direct)
+        "relay" => .Some(.Relay)
+        _ => .None
+    }
+    Reading { link, rtt_ms: line.rtt_ms, open: line.active_streams }
+}
+
+/// Longest status line accepted.
+const MAX_LINE: u64 = 65_536
+
+/// Asks iroh-proxy for its status. It answers one line and hangs up.
+pub fn Reading.fetch(socket: str) -> Reading needs { std.os.Libc } fails { Unreadable } {
+    let fd = std.os.unix_connect_nonblocking(socket) catch { std.os.Errno { .. } => return Reading.stopped() }
+    defer std.os.close_quiet(move fd)
+    let text = std.bytes.Bytes.new()
+    let chunk: [u8; 4096] = [0; 4096]
+    while text.len() < MAX_LINE {
+        if std.os.term_poll(fd.borrow().raw_fd(), std.os.POLLIN, 1_000) <= 0 { fail Unreadable {} }
+        let n = std.os.recv(fd, mut chunk) catch { std.os.Errno { .. } => fail Unreadable {} }
+        if n == 0 { break }
+        text.push_bytes(chunk[0..n])
+    }
+    let line = text.to_str() catch { std.Malformed { .. } => fail Unreadable {} }
+    Reading.parse(line)?
+}

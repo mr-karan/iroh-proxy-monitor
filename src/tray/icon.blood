@@ -1,0 +1,81 @@
+/// The tray glyph, drawn as pixels: two ends and how they are joined.
+namespace monitor.tray
+
+@derive(Copy, Eq, Show)
+pub enum Glyph { Direct, Relay, Stuck, Down, Stopped }
+
+/// Side of the square icon. COSMIC scales it down to the panel's size.
+pub const SIDE: u64 = 64
+
+/// Shapes are placed on a grid this wide.
+const GRID: f32 = 16.0
+
+/// A line with round ends. A dot is a line of no length.
+@derive(Copy)
+struct Stroke { ax: f32, ay: f32, bx: f32, by: f32, r: f32 }
+
+priv fn dot(x: f32, y: f32, r: f32) -> Stroke { Stroke { ax: x, ay: y, bx: x, by: y, r } }
+
+priv fn line(ax: f32, ay: f32, bx: f32, by: f32) -> Stroke { Stroke { ax, ay, bx, by, r: 0.8 } }
+
+/// Distance from a point to the stroke's edge, negative inside.
+priv fn Stroke.distance(s: Stroke, x: f32, y: f32) -> f32 {
+    let dx = s.bx - s.ax
+    let dy = s.by - s.ay
+    let len2 = dx * dx + dy * dy
+    let t = if len2 == 0.0 { 0.0 } else {
+        std.num.clamp(((x - s.ax) * dx + (y - s.ay) * dy) / len2, 0.0, 1.0)
+    }
+    let px = x - s.ax - t * dx
+    let py = y - s.ay - t * dy
+    (px * px + py * py).sqrt() - s.r
+}
+
+priv fn strokes(g: Glyph) -> Vec<Stroke> {
+    match g {
+        .Direct => [dot(3.0, 8.0, 2.2), dot(13.0, 8.0, 2.2), line(3.0, 8.0, 13.0, 8.0)]
+        .Relay | .Stuck => [
+            dot(3.0, 11.5, 2.2), dot(13.0, 11.5, 2.2), dot(8.0, 4.5, 1.7)
+            line(3.0, 11.5, 8.0, 4.5), line(8.0, 4.5, 13.0, 11.5)
+        ]
+        .Down => [
+            dot(2.6, 8.0, 2.0), dot(13.4, 8.0, 2.0)
+            line(6.2, 6.2, 9.8, 9.8), line(9.8, 6.2, 6.2, 9.8)
+        ]
+        .Stopped => [dot(3.0, 8.0, 2.2), dot(13.0, 8.0, 2.2)]
+    }
+}
+
+const BADGE: Stroke = Stroke { ax: 13.0, ay: 3.4, bx: 13.0, by: 3.4, r: 2.7 }
+const BADGE_GAP: f32 = 1.0
+
+/// How much of a pixel lies inside an edge `d` pixels away.
+priv fn cover(d: f32) -> f32 { std.num.clamp(0.5 - d, 0.0, 1.0) }
+
+/// `SIDE` x `SIDE` pixels, each alpha, red, green, blue. `ink` and `badge` are 0xRRGGBB.
+pub fn draw(g: Glyph, ink: u32, badge: u32) -> Vec<u8> {
+    let shape = strokes(g)
+    let per_unit = SIDE.to_f32() / GRID
+    let out: Vec<u8> = Vec.with_capacity(SIDE * SIDE * 4)
+    for row in 0..SIDE {
+        for col in 0..SIDE {
+            let x = (col.to_f32() + 0.5) / per_unit
+            let y = (row.to_f32() + 0.5) / per_unit
+            let near: f32 = 1000.0
+            for s in shape { near = std.num.min(near, s.distance(x, y)) }
+            let alpha = cover(near * per_unit)
+            let rgb = ink
+            if g is .Stuck {
+                let d = BADGE.distance(x, y)
+                alpha = alpha * (1.0 - cover((d - BADGE_GAP) * per_unit))
+                let on = cover(d * per_unit)
+                if on > 0.0 { alpha = on; rgb = badge }
+            }
+            out.push((alpha * 255.0 + 0.5).to_u8())
+            out.push((rgb >> 16).to_u8())
+            out.push((rgb >> 8).to_u8())
+            out.push(rgb.to_u8())
+        }
+    }
+    out
+}

@@ -1,0 +1,325 @@
+/// The running app: reads the connection, keeps the tray and history up to date, and opens the dropdown.
+namespace monitor
+
+const POLL_MS: u64 = 2_000
+
+/// The wall clock running this far ahead of the awake clock means the laptop slept.
+const SLEPT_SECS: i64 = 20
+
+pub struct App {
+    pub m: monitor.panel.Model
+    pub item: monitor.tray.Item = monitor.tray.Item { pixels: [], tooltip: "" }
+    drawn: Option<(monitor.tray.Glyph, u32, u32)> = .None
+    /// Shows made-up data and touches nothing real.
+    pub staged: bool = false
+    pub force_dark: Option<bool> = .None
+    pub socket: str = ""
+    pub file: str = ""
+    mono: u64 = 0
+    next: u64 = 0
+    /// The notification on screen, and the call that will name it.
+    notice: u32 = 0
+    notice_call: u32 = 0
+    wish: Option<monitor.panel.Tap> = .None
+    /// When the dropdown last closed because something else was clicked.
+    blurred: u64 = 0
+    pub changed: bool = true
+}
+
+pub fn awake_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+// Starting
+
+/// Loads the last seven days, filling in what the journal knows about the time this app was not running.
+pub fn App.recall(mut a: App) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    a.m.history = monitor.link.History.parse(std.sys.Fs.read_text(a.file) ?? "")
+    let since = std.num.max(a.m.history.last_at(), a.m.now - monitor.link.KEEP_SECS)
+    for line in journal(since).split("\n") {
+        if monitor.link.from_journal(line) is .Some(s) && s.at > since { let _ = a.m.history.add(s) }
+    }
+    a.m.history.trim(a.m.now)
+    std.sys.Fs.write_atomic(a.file, std.bytes.of_str(a.m.history.text())) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("Could not write ${a.file}")
+    }
+    let spells = a.m.history.spells.view_of()
+    if spells.is_empty() { return }
+    let (relay, reconnects, here) = a.m.history.standing(a.m.now)
+    a.m.track = monitor.link.Track.resume(
+        spells[spells.len() - 1].link, secs_ms(here), secs_ms(relay), reconnects, awake_ms()
+    )
+}
+
+priv fn secs_ms(s: i64) -> u64 { std.num.max(s, 0).to_u64() * 1000 }
+
+priv fn journal(since: i64) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("journalctl")
+    for part in ["--user", "--unit=iroh-proxy", "--output=json", "--output-fields=MESSAGE", "--quiet", "--since=@$since"] {
+        std.sys.arg(mut cmd, part)
+    }
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "" }
+    out.stdout.clone()
+}
+
+/// Joins the tray and asks to hear about theme changes, notification clicks and a restarted panel.
+pub fn App.join(mut a: App, mut bus: monitor.dbus.Bus) needs { std.os.Libc } fails { monitor.dbus.Lost } {
+    a.dress(mut bus)?
+    bus.watch("type='signal',member='NameOwnerChanged',arg0='org.kde.StatusNotifierWatcher'")?
+    bus.watch("type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged'")?
+    bus.watch("type='signal',interface='org.freedesktop.Notifications',member='ActionInvoked'")?
+    let _ = bus.send(monitor.tray.register())?
+}
+
+// Watching
+
+/// Does whatever is due, waiting up to `wait` ms for a message first. Says what the user asked for.
+pub fn App.turn(mut a: App, mut bus: monitor.dbus.Bus, wait: u64) -> monitor.tray.Ask
+    needs { std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { monitor.dbus.Lost }
+{
+    if awake_ms() >= a.next { a.look(mut bus)? }
+    let now = awake_ms()
+    let left = if a.next > now { a.next - now } else { 0 }
+    let got = bus.next(std.num.min(wait, left).to_i32())?
+    while got is .Some(m) {
+        let ask = a.hear(mut bus, m)?
+        if !(ask is .Nothing) { return ask }
+        got = bus.next(0)?
+    }
+    .Nothing
+}
+
+priv fn App.hear(mut a: App, mut bus: monitor.dbus.Bus, m: monitor.dbus.Msg) -> monitor.tray.Ask
+    needs { std.os.Libc, std.sys.Env, std.sys.Fs } fails { monitor.dbus.Lost }
+{
+    if m.kind is .Call {
+        let (out, ask) = a.item.answer(m)
+        let _ = bus.send(out)?
+        return ask
+    }
+    if m.kind is .Reply && a.notice_call != 0 && m.reply_to == a.notice_call {
+        let r = monitor.dbus.Reader.new(m.body)
+        a.notice = r.u32() ?? 0
+        return .Nothing
+    }
+    match m.member {
+        // The panel started again and forgot its items.
+        "NameOwnerChanged" => { let _ = bus.send(monitor.tray.register())? }
+        "SettingChanged" => {
+            a.m.palette = monitor.panel.Palette.load(a.force_dark)
+            a.changed = true
+            a.dress(mut bus)?
+        }
+        "ActionInvoked" => {
+            let r = monitor.dbus.Reader.new(m.body)
+            if a.notice != 0 && (r.u32() ?? 0) == a.notice { return .Open }
+        }
+        _ => {}
+    }
+    .Nothing
+}
+
+/// Reads the connection and records what changed.
+priv fn App.look(mut a: App, mut bus: monitor.dbus.Bus)
+    needs { std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Stdio } fails { monitor.dbus.Lost }
+{
+    let mono = awake_ms()
+    let wall = std.sys.Clock.wall()
+    let now = wall.ns / 1_000_000_000
+    let awake = ((mono - a.mono) / 1000).to_i64()
+    if a.mono > 0 && now - a.m.now > awake + SLEPT_SECS { a.record_gap(a.m.now + 1, now) }
+    a.mono = mono
+    a.next = mono + POLL_MS
+    a.m.now = now
+    a.m.zone = std.sys.Clock.zone_offset(wall) ?? a.m.zone
+    a.changed = true
+
+    let link = a.m.track.link
+    if !a.staged {
+        let r = monitor.link.Reading.fetch(a.socket) catch { monitor.link.Unreadable { .. } => return }
+        link = r.link ?? link
+        a.m.rtt_ms = r.rtt_ms
+        a.m.open = r.open
+        a.m.trouble = r.trouble
+        if a.m.history.add(monitor.link.Spell { at: now, link, ms: r.rtt_ms }) {
+            a.append(a.m.history.spells[a.m.history.spells.len() - 1].line())
+        }
+        a.measure(now)
+    }
+    let news = a.m.track.see(link, mono)
+    a.dress(mut bus)?
+    a.tell(mut bus, news)?
+}
+
+/// Keeps the slowest round trip of each minute.
+priv fn App.measure(mut a: App, now: i64) needs { std.sys.Fs, std.sys.Stdio } {
+    if a.m.minute is .Some(s) && s.at / 60 != now / 60 {
+        a.m.history.samples.push(s)
+        a.append(s.line())
+        a.m.minute = .None
+        if now / 3600 != s.at / 3600 { a.m.history.trim(now) }
+    }
+    let .Some(ms) = a.m.rtt_ms else { return }
+    let worst: u64 = if a.m.minute is .Some(s) { std.num.max(s.ms, ms) } else { ms }
+    a.m.minute = .Some(monitor.link.Sample { at: now, ms: worst })
+}
+
+priv fn App.record_gap(mut a: App, from: i64, to: i64) needs { std.sys.Fs, std.sys.Stdio } {
+    let before = a.m.history.spells.len()
+    a.m.history.gap(from, to)
+    if a.staged { return }
+    for i in before..a.m.history.spells.len() { a.append(a.m.history.spells[i].line()) }
+}
+
+priv fn App.append(a: App, line: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        let fd = std.sys.Fs.open(a.file, .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
+    } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("Could not write ${a.file}") }
+}
+
+/// Brings the tray icon and its tooltip up to date.
+priv fn App.dress(mut a: App, mut bus: monitor.dbus.Bus) needs { std.os.Libc } fails { monitor.dbus.Lost } {
+    let phase = a.m.track.phase()
+    let glyph: monitor.tray.Glyph = match phase {
+        .Direct => .Direct
+        .Relay => .Relay
+        .Stuck | .StillStuck => .Stuck
+        .Down => .Down
+        .Waiting | .Restarting | .Stopped => .Stopped
+    }
+    let look = (glyph, a.m.palette.ink, a.m.palette.bad)
+    if a.drawn != .Some(look) {
+        a.drawn = .Some(look)
+        a.item.pixels = monitor.tray.draw(look.0, look.1, look.2)
+        let _ = bus.send(monitor.tray.icon_changed())?
+    }
+    let tip = monitor.panel.title(phase)
+    if a.m.rtt_ms is .Some(ms) { tip.push(", ${monitor.panel.round_trip(ms)}") }
+    if tip != a.item.tooltip {
+        a.item.tooltip = tip
+        let _ = bus.send(monitor.tray.tooltip_changed())?
+    }
+}
+
+const NOTICES: str = "org.freedesktop.Notifications"
+const NOTICES_PATH: str = "/org/freedesktop/Notifications"
+
+priv fn App.tell(mut a: App, mut bus: monitor.dbus.Bus, news: monitor.link.News)
+    needs { std.os.Libc } fails { monitor.dbus.Lost }
+{
+    let trip = if a.m.rtt_ms is .Some(ms) { ", ${monitor.panel.round_trip(ms)} round trip" } else { "" }
+    let (title, body) = match news {
+        .None => return
+        .Direct => {
+            if a.notice != 0 {
+                let m = monitor.dbus.call(NOTICES, NOTICES_PATH, NOTICES, "CloseNotification")
+                m.sig = "u"
+                monitor.dbus.put_u32(mut m.body, a.notice)
+                let _ = bus.send(m)?
+                a.notice = 0
+            }
+            return
+        }
+        .Stuck => ("Homelab is stuck on the relay", "${monitor.panel.span(a.m.track.seconds())} on the relay$trip")
+        .StillStuck => ("Homelab is still on the relay", "The restart did not help. This network may be blocking direct routes.")
+    }
+    let m = monitor.dbus.call(NOTICES, NOTICES_PATH, NOTICES, "Notify")
+    m.sig = "susssasa{sv}i"
+    monitor.dbus.put_str(mut m.body, "iroh-proxy")
+    monitor.dbus.put_u32(mut m.body, a.notice)
+    monitor.dbus.put_str(mut m.body, "iroh-proxy-monitor")
+    monitor.dbus.put_str(mut m.body, title)
+    monitor.dbus.put_str(mut m.body, body)
+    let actions = monitor.dbus.open_array(mut m.body, 4)
+    monitor.dbus.put_str(mut m.body, "default")
+    monitor.dbus.put_str(mut m.body, "Open")
+    monitor.dbus.close_array(mut m.body, actions)
+    let hints = monitor.dbus.open_array(mut m.body, 8)
+    monitor.dbus.close_array(mut m.body, hints)
+    monitor.dbus.put_i32(mut m.body, -1)
+    a.notice_call = bus.send(m)?
+}
+
+/// Restarts iroh-proxy, or starts it when it has stopped.
+priv fn App.restart(mut a: App) needs { std.sys.Process, std.sys.Clock } {
+    let ok = a.staged
+    if !a.staged {
+        let cmd = std.sys.command("systemctl")
+        for part in ["--user", "--no-block", "restart", "iroh-proxy"] { std.sys.arg(mut cmd, part) }
+        std.sys.timeout(mut cmd, 10_000_000_000)
+        ok = try { std.sys.Process.run_status(cmd)?.status is .Code { code: 0 } } catch { std.sys.IoError { .. } => false }
+    }
+    a.m.failed = !ok
+    if ok { a.m.track.restarted(awake_ms()) }
+    a.changed = true
+}
+
+// The dropdown
+
+pub fn App.tap(mut a: App, tap: monitor.panel.Tap) {
+    match tap {
+        .Show(range) => { a.m.range = range; a.m.hover = .None }
+        .Hover(at) => a.m.hover = at
+        .Ask => { a.m.confirm = true; a.m.failed = false }
+        .Cancel => a.m.confirm = false
+        .Restart => { a.m.confirm = false; a.wish = .Some(tap) }
+        .Close => a.wish = .Some(tap)
+    }
+    a.changed = true
+}
+
+pub fn dress_fonts(mut sh: ui.Window) needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
+    let family = monitor.panel.font_family()
+    let _ = sh.font(monitor.panel.REGULAR, family, 0)
+    let _ = sh.font(monitor.panel.SEMIBOLD, family, 2)
+}
+
+/// Opens the dropdown and keeps watching until it closes. True when the user chose to quit.
+pub fn App.drop_down(mut a: App, mut bus: monitor.dbus.Bus) -> bool
+    needs {
+        ui.WindowHost, ui.WaylandHost, std.os.Libc
+        std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio
+    } fails { monitor.dbus.Lost }
+{
+    let (w, h) = (monitor.panel.WIDTH, monitor.panel.HEIGHT)
+    let sh = ui.Window.open_layer(w, h, "iroh-proxy", .Dark, .FloatingPanel {}, ui.WaylandOptions {
+        layer: .Some(.Top), top: .Some(4), right: .Some(4), keyboard: .OnDemand
+    })
+    defer sh.close()
+    if !sh.is_open() { std.sys.Stdio.eprintln("Could not open the dropdown"); return false }
+    dress_fonts(mut sh)
+    let scene = ui.Scene.new<monitor.panel.Tap>(w, h)
+    let events = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 32]
+    let focused = false
+    a.wish = .None
+    a.changed = true
+    let quit = false
+    while true {
+        if a.changed { scene.invalidate(); a.changed = false }
+        let kind = scene.step_host_with(a.m, mut sh, monitor.panel.draw)
+        let _ = sh.present(mut scene, kind, scene.wants_frame())
+        let alive = sh.poll_inputs_with(
+            50, mut events, mut scene, mut a, ui.OutlineText {}
+            { a, mut v => monitor.panel.draw(a.m, mut v) }
+            { mut a, move tap, move cmds => a.tap(tap); cmds }
+        )
+        if !alive { break }
+        if sh.panel_has_key_focus() { focused = true } else if focused { a.blurred = awake_ms(); break }
+        if a.wish is .Some(.Restart) { a.wish = .None; a.restart() }
+        if a.wish is .Some(_) { break }
+        match a.turn(mut bus, 0)? {
+            .Toggle => break
+            .Quit => { quit = true; break }
+            .Restart => { a.m.confirm = true; a.changed = true }
+            .Open | .Nothing => {}
+        }
+    }
+    a.m.confirm = false
+    a.m.hover = .None
+    quit
+}
+
+/// A click on the tray icon while the dropdown is open closes it by taking focus. Opening it again
+/// would undo that.
+pub fn App.just_closed(a: App) -> bool needs { std.sys.Clock } { awake_ms() - a.blurred < 400 }

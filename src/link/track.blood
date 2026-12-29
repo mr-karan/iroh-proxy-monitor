@@ -1,0 +1,85 @@
+/// Follows the connection over time and decides when it is stuck on the relay.
+namespace monitor.link
+
+/// Time on the relay without a direct route before the connection counts as stuck.
+pub const STUCK_MS: u64 = 60_000
+
+/// How long after a restart a lost connection still counts as restarting.
+const RESTART_MS: u64 = 20_000
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Waiting, Direct, Relay, Stuck, StillStuck, Restarting, Down, Stopped }
+
+@derive(Copy, Eq, Show)
+pub enum Restart { None, Asked { at: u64 }, Tried }
+
+/// Something worth telling the user, once.
+@derive(Copy, Eq, Show)
+pub enum News { None, Stuck, StillStuck, Direct }
+
+/// All times are in milliseconds the laptop was awake.
+@derive(Copy)
+pub struct Track {
+    pub link: Link = .Off
+    pub since: u64 = 0
+    /// Time on the relay since the last direct route. Reconnecting does not reset it.
+    pub relay_ms: u64 = 0
+    pub reconnects: u64 = 0
+    pub restart: Restart = .None
+    told: bool = false
+    now: u64 = 0
+}
+
+pub fn Track.is_stuck(t: Track) -> bool { t.relay_ms >= STUCK_MS }
+
+/// Takes one reading at time `now` and says what is new.
+pub fn Track.see(mut t: Track, link: Link, now: u64) -> News {
+    if t.link is .Relay { t.relay_ms += now - t.now }
+    t.now = now
+    if link != t.link {
+        if link is .Relay && t.relay_ms > 0 { t.reconnects += 1 }
+        t.link = link
+        t.since = now
+    }
+    if t.restart is .Asked { at } && (link is .Direct | .Relay || now - at > RESTART_MS) { t.restart = .Tried }
+    if link is .Direct {
+        let news: News = if t.told { .Direct } else { .None }
+        t.relay_ms = 0
+        t.reconnects = 0
+        t.restart = .None
+        t.told = false
+        return news
+    }
+    if !(link is .Relay) || !t.is_stuck() || t.told { return .None }
+    t.told = true
+    if t.restart is .Tried { .StillStuck } else { .Stuck }
+}
+
+/// Starts from what the journal says: `ms` already spent in `link`, `relay_ms` of it on the relay.
+pub fn Track.resume(link: Link, ms: u64, relay_ms: u64, reconnects: u64, now: u64) -> Track {
+    Track { link, since: now - std.num.min(ms, now), relay_ms, reconnects, now }
+}
+
+/// The user asked for a restart. The clock starts over so the new connection gets its chance.
+pub fn Track.restarted(mut t: Track, now: u64) {
+    t.restart = .Asked { at: now }
+    t.relay_ms = 0
+    t.reconnects = 0
+    t.told = false
+}
+
+pub fn Track.phase(t: Track) -> Phase {
+    if t.restart is .Asked { .. } { return .Restarting }
+    match t.link {
+        .Off => .Waiting
+        .Direct => .Direct
+        .Relay => if !t.is_stuck() { .Relay } else if t.restart is .Tried { .StillStuck } else { .Stuck }
+        .Down => .Down
+        .Stopped => .Stopped
+    }
+}
+
+/// How long the current phase has lasted, in seconds.
+pub fn Track.seconds(t: Track) -> u64 {
+    (if t.link is .Relay { t.relay_ms } else { t.now - t.since }) / 1000
+}

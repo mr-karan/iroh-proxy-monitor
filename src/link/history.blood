@@ -1,0 +1,113 @@
+/// What the connection did over the last seven days.
+namespace monitor.link
+
+pub const KEEP_SECS: i64 = 7 * 86_400
+
+/// The connection became `link` at `at` (Unix seconds) and stayed until the next spell.
+@derive(Copy, Eq, Show)
+pub struct Spell { pub at: i64, pub link: Link, pub ms: Option<u64> = .None }
+
+/// The slowest round trip in the minute that ended at `at`.
+@derive(Copy, Eq, Show)
+pub struct Sample { pub at: i64, pub ms: u64 }
+
+pub struct History {
+    pub spells: Vec<Spell> = []
+    pub samples: Vec<Sample> = []
+}
+
+/// Adds a change, unless nothing changed or time went backwards. True when it was added.
+pub fn History.add(mut h: History, s: Spell) -> bool {
+    if h.spells.len() > 0 {
+        let last = h.spells[h.spells.len() - 1]
+        if last.link == s.link || s.at < last.at { return false }
+    }
+    h.spells.push(s)
+    true
+}
+
+/// Records that nobody was looking between `from` and `to`, such as while the laptop slept.
+pub fn History.gap(mut h: History, from: i64, to: i64) {
+    if h.spells.is_empty() { return }
+    let last = h.spells[h.spells.len() - 1]
+    if h.add(Spell { at: from, link: .Off }) { let _ = h.add(Spell { at: to, link: last.link, ms: last.ms }) }
+}
+
+/// The last moment anything was recorded.
+pub fn History.last_at(h: History) -> i64 {
+    let a: i64 = if h.spells.is_empty() { 0 } else { h.spells[h.spells.len() - 1].at }
+    let b: i64 = if h.samples.is_empty() { 0 } else { h.samples[h.samples.len() - 1].at }
+    std.num.max(a, b)
+}
+
+/// Drops what is older than seven days, keeping the spell that was running then.
+pub fn History.trim(mut h: History, now: i64) {
+    let start = now - KEEP_SECS
+    let running = 0u64
+    for i in 0..h.spells.len() { if h.spells[i].at <= start { running = i } }
+    h.spells = [s for s in h.spells.view_of()[running..]]
+    h.samples = [s for s in h.samples if s.at >= start]
+}
+
+// The file: one record a line, `direct 1735460000 7` for a spell and `ms 1735460060 7` for a sample.
+
+priv fn word(l: Link) -> str {
+    match l { .Direct => "direct", .Relay => "relay", .Down => "down", .Stopped => "stopped", .Off => "off" }
+}
+
+pub fn Spell.line(s: Spell) -> str {
+    match s.ms { .Some(ms) => "${word(s.link)} ${s.at} $ms\n", .None => "${word(s.link)} ${s.at}\n" }
+}
+
+pub fn Sample.line(s: Sample) -> str { "ms ${s.at} ${s.ms}\n" }
+
+pub fn History.text(h: History) -> str {
+    let out = ""
+    for s in h.spells { out.push(s.line()) }
+    for s in h.samples { out.push(s.line()) }
+    out
+}
+
+/// Reads the file back. Lines it cannot read, such as one cut off by a crash, are skipped.
+pub fn History.parse(text: str) -> History {
+    let h = History {}
+    for line in text.split("\n") {
+        let parts = [p.clone() for p in line.split(" ")]
+        if parts.len() < 2 { continue }
+        let at = parts[1].parse_i64() ?? 0
+        if at <= 0 { continue }
+        let ms: Option<u64> = if parts.len() > 2 { number(parts[2]) } else { .None }
+        let link: Link = match parts[0] {
+            "ms" => { if ms is .Some(v) { h.samples.push(Sample { at, ms: v }) }; continue }
+            "direct" => .Direct
+            "relay" => .Relay
+            "down" => .Down
+            "stopped" => .Stopped
+            "off" => .Off
+            _ => continue
+        }
+        let _ = h.add(Spell { at, link, ms })
+    }
+    h
+}
+
+priv fn number(text: str) -> Option<u64> {
+    let v = text.parse_i64() ?? -1
+    if v < 0 { .None } else { .Some(v.to_u64()) }
+}
+
+/// Where the current run without a direct route stands: relay seconds, reconnects, seconds in this state.
+pub fn History.standing(h: History, now: i64) -> (i64, u64, i64) {
+    let relay: i64 = 0
+    let runs = 0u64
+    let end = now
+    let current: i64 = 0
+    for back in 0..h.spells.len() {
+        let s = h.spells[h.spells.len() - 1 - back]
+        if back == 0 { current = now - s.at }
+        if s.link is .Direct { break }
+        if s.link is .Relay { relay += end - s.at; runs += 1 }
+        end = s.at
+    }
+    (relay, if runs > 0 { runs - 1 } else { 0 }, current)
+}

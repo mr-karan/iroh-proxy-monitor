@@ -1,0 +1,11 @@
+namespace monitor.dbus
+
+test "the socket path comes out of the bus address" {
+    assert socket_path("unix:path=/run/user/1000/bus") == .Some("/run/user/1000/bus")
+    assert socket_path("unix:abstract=/tmp/x;unix:guid=1,path=/a") == .Some("/a")
+    assert socket_path("tcp:host=localhost") is .None
+}
+
+test "the user id is sent as hex digits" {
+    assert uid_hex(1000) == "31303030"
+}

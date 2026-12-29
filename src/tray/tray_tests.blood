@@ -1,0 +1,50 @@
+namespace monitor.tray
+
+priv fn alpha_at(pixels: [u8], x: f32, y: f32) -> u8 {
+    let col = (x / 16.0 * SIDE.to_f32()).to_u64()
+    let row = (y / 16.0 * SIDE.to_f32()).to_u64()
+    pixels[(row * SIDE + col) * 4]
+}
+
+test "each state has its own shape" {
+    let direct = draw(.Direct, 0xffffff, 0xff0000)
+    let relay = draw(.Relay, 0xffffff, 0xff0000)
+    let stopped = draw(.Stopped, 0xffffff, 0xff0000)
+    assert direct.len() == SIDE * SIDE * 4
+    assert alpha_at(direct, 8.0, 8.0) == 255
+    assert alpha_at(relay, 8.0, 4.5) == 255 && alpha_at(relay, 8.0, 8.0) == 0
+    assert alpha_at(stopped, 8.0, 8.0) == 0
+}
+
+test "only the stuck icon carries the badge colour" {
+    // Grid (13, 3.4) at 4 pixels a unit.
+    let badge_at: u64 = (13 * SIDE + 52) * 4
+    let stuck = draw(.Stuck, 0xffffff, 0xff0000)
+    assert stuck[badge_at] == 255 && stuck[badge_at + 1] == 0xff && stuck[badge_at + 2] == 0
+    assert draw(.Relay, 0xffffff, 0xff0000)[badge_at] == 0
+}
+
+priv fn item() -> Item { Item { pixels: draw(.Direct, 0, 0), tooltip: "Direct" } }
+
+priv fn called(iface: str, member: str) -> monitor.dbus.Msg {
+    monitor.dbus.Msg { kind: .Call, serial: 5, sender: ":1.9", iface: iface.clone(), member: member.clone() }
+}
+
+test "a left click toggles and a menu click restarts" {
+    let (_, ask) = item().answer(called("org.kde.StatusNotifierItem", "Activate"))
+    assert ask is .Toggle
+    let m = called("com.canonical.dbusmenu", "Event")
+    let b = std.bytes.Bytes.new()
+    monitor.dbus.put_i32(mut b, 2)
+    monitor.dbus.put_str(mut b, "clicked")
+    m.body = b.view_of().to_vec()
+    let (_, chosen) = item().answer(m)
+    assert chosen is .Restart
+}
+
+test "an unknown call and a cut-off body both get an error reply" {
+    let (a, _) = item().answer(called("org.example.Other", "Nope"))
+    assert a.kind is .Error && a.reply_to == 5
+    let (b, _) = item().answer(called("com.canonical.dbusmenu", "Event"))
+    assert b.kind is .Error
+}

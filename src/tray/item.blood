@@ -1,0 +1,203 @@
+/// The tray item and its right-click menu, as the panel sees them over D-Bus.
+namespace monitor.tray
+
+pub const ITEM_PATH: str = "/StatusNotifierItem"
+const MENU_PATH: str = "/Menu"
+const ITEM: str = "org.kde.StatusNotifierItem"
+const MENU: str = "com.canonical.dbusmenu"
+
+pub const WATCHER: str = "org.kde.StatusNotifierWatcher"
+
+/// What the user asked for.
+@derive(Copy, Eq, Show)
+pub enum Ask { Nothing, Toggle, Open, Restart, Quit }
+
+pub struct Item {
+    pub pixels: Vec<u8>
+    pub tooltip: str
+}
+
+const MENU_ITEMS: [(i32, str); 4] = [(1, "Open"), (2, "Restart iroh-proxy…"), (3, ""), (4, "Quit")]
+
+priv fn ask_for(id: i32) -> Ask {
+    match id { 1 => .Open, 2 => .Restart, 4 => .Quit, _ => .Nothing }
+}
+
+pub fn register() -> monitor.dbus.Out {
+    let m = monitor.dbus.call(WATCHER, "/StatusNotifierWatcher", WATCHER, "RegisterStatusNotifierItem")
+    m.sig = "s"
+    monitor.dbus.put_str(mut m.body, ITEM_PATH)
+    m
+}
+
+pub fn icon_changed() -> monitor.dbus.Out { monitor.dbus.signal(ITEM_PATH, ITEM, "NewIcon") }
+
+pub fn tooltip_changed() -> monitor.dbus.Out { monitor.dbus.signal(ITEM_PATH, ITEM, "NewToolTip") }
+
+/// Answers a call to the item or its menu, and says what the user asked for.
+pub fn Item.answer(it: Item, m: monitor.dbus.Msg) -> (monitor.dbus.Out, Ask) {
+    let known = it.try_answer(m) catch {
+        monitor.dbus.Bad.Truncated | monitor.dbus.Bad.BigEndian | monitor.dbus.Bad.TooLong | monitor.dbus.Bad.WrongType | monitor.dbus.Bad.NotText => .None
+    }
+    match move known {
+        .Some(answer) => move answer
+        .None => (monitor.dbus.refuse(m, "org.freedesktop.DBus.Error.UnknownMethod"), .Nothing)
+    }
+}
+
+priv fn Item.try_answer(it: Item, m: monitor.dbus.Msg) -> Option<(monitor.dbus.Out, Ask)> fails { monitor.dbus.Bad } {
+    match m.iface {
+        "org.freedesktop.DBus.Peer" => .Some((monitor.dbus.reply(m), .Nothing))
+        "org.freedesktop.DBus.Properties" => match it.properties(m)? {
+            .Some(out) => .Some((move out, .Nothing))
+            .None => .None
+        }
+        "org.kde.StatusNotifierItem" =>
+            .Some((monitor.dbus.reply(m), if m.member == "Activate" { .Toggle } else { .Nothing }))
+        "com.canonical.dbusmenu" => menu_call(m)?
+        _ => .None
+    }
+}
+
+// Item properties
+
+const ITEM_PROPS: [str; 11] = [
+    "Category", "Id", "Title", "Status", "WindowId", "IconName", "IconThemePath", "IconPixmap", "ToolTip"
+    "ItemIsMenu", "Menu"
+]
+const MENU_PROPS: [str; 3] = ["Version", "Status", "TextDirection"]
+
+/// Writes one property as a variant. False when there is no such property.
+priv fn Item.put(it: Item, iface: str, name: str, mut b: std.bytes.Bytes) -> bool {
+    match name {
+        "Version" => { monitor.dbus.put_sig(mut b, "u"); monitor.dbus.put_u32(mut b, 3) }
+        "Status" => put_text(mut b, "s", if iface == MENU { "normal" } else { "Active" })
+        "TextDirection" => put_text(mut b, "s", "ltr")
+        "Category" => put_text(mut b, "s", "SystemServices")
+        "Id" => put_text(mut b, "s", "iroh-proxy-monitor")
+        "Title" => put_text(mut b, "s", "iroh-proxy")
+        "IconName" | "IconThemePath" => put_text(mut b, "s", "")
+        "Menu" => put_text(mut b, "o", MENU_PATH)
+        "WindowId" => { monitor.dbus.put_sig(mut b, "i"); monitor.dbus.put_i32(mut b, 0) }
+        "ItemIsMenu" => { monitor.dbus.put_sig(mut b, "b"); monitor.dbus.put_bool(mut b, false) }
+        "IconPixmap" => { monitor.dbus.put_sig(mut b, "a(iiay)"); it.put_pixmap(mut b) }
+        "ToolTip" => {
+            monitor.dbus.put_sig(mut b, "(sa(iiay)ss)")
+            monitor.dbus.align(mut b, 8)
+            monitor.dbus.put_str(mut b, "")
+            let no_icons = monitor.dbus.open_array(mut b, 8)
+            monitor.dbus.close_array(mut b, no_icons)
+            monitor.dbus.put_str(mut b, it.tooltip)
+            monitor.dbus.put_str(mut b, "")
+        }
+        _ => return false
+    }
+    true
+}
+
+priv fn put_text(mut b: std.bytes.Bytes, sig: str, text: str) {
+    monitor.dbus.put_sig(mut b, sig)
+    monitor.dbus.put_str(mut b, text)
+}
+
+priv fn Item.put_pixmap(it: Item, mut b: std.bytes.Bytes) {
+    let icons = monitor.dbus.open_array(mut b, 8)
+    monitor.dbus.put_i32(mut b, SIDE.to_i32())
+    monitor.dbus.put_i32(mut b, SIDE.to_i32())
+    monitor.dbus.put_u32(mut b, it.pixels.len().to_u32())
+    b.push_bytes(it.pixels)
+    monitor.dbus.close_array(mut b, icons)
+}
+
+priv fn Item.properties(it: Item, m: monitor.dbus.Msg) -> Option<monitor.dbus.Out> fails { monitor.dbus.Bad } {
+    let r = monitor.dbus.Reader.new(m.body)
+    let out = monitor.dbus.reply(m)
+    let iface = r.text()?
+    match m.member {
+        "Get" => {
+            out.sig = "v"
+            if it.put(iface, r.text()?, mut out.body) { .Some(move out) } else { .None }
+        }
+        "GetAll" => {
+            out.sig = "a{sv}"
+            let all = monitor.dbus.open_array(mut out.body, 8)
+            if iface == ITEM { for name in ITEM_PROPS { it.put_entry(iface, name, mut out.body) } }
+            if iface == MENU { for name in MENU_PROPS { it.put_entry(iface, name, mut out.body) } }
+            monitor.dbus.close_array(mut out.body, all)
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+priv fn Item.put_entry(it: Item, iface: str, name: str, mut b: std.bytes.Bytes) {
+    monitor.dbus.align(mut b, 8)
+    monitor.dbus.put_str(mut b, name)
+    let _ = it.put(iface, name, mut b)
+}
+
+// Menu
+
+priv fn put_menu_props(mut b: std.bytes.Bytes, id: i32, label: str) {
+    let props = monitor.dbus.open_array(mut b, 8)
+    if id == 0 {
+        monitor.dbus.put_key(mut b, "children-display", "s")
+        monitor.dbus.put_str(mut b, "submenu")
+    } else if label.is_empty() {
+        monitor.dbus.put_key(mut b, "type", "s")
+        monitor.dbus.put_str(mut b, "separator")
+    } else {
+        monitor.dbus.put_key(mut b, "label", "s")
+        monitor.dbus.put_str(mut b, label)
+    }
+    monitor.dbus.close_array(mut b, props)
+}
+
+priv fn put_menu_node(mut b: std.bytes.Bytes, id: i32, label: str) {
+    monitor.dbus.align(mut b, 8)
+    monitor.dbus.put_i32(mut b, id)
+    put_menu_props(mut b, id, label)
+    let children = monitor.dbus.open_array(mut b, 1)
+    if id == 0 {
+        for item in MENU_ITEMS {
+            monitor.dbus.put_sig(mut b, "(ia{sv}av)")
+            put_menu_node(mut b, item.0, item.1)
+        }
+    }
+    monitor.dbus.close_array(mut b, children)
+}
+
+priv fn menu_call(m: monitor.dbus.Msg) -> Option<(monitor.dbus.Out, Ask)> fails { monitor.dbus.Bad } {
+    let r = monitor.dbus.Reader.new(m.body)
+    let out = monitor.dbus.reply(m)
+    match m.member {
+        "GetLayout" => {
+            out.sig = "u(ia{sv}av)"
+            monitor.dbus.put_u32(mut out.body, 1)
+            put_menu_node(mut out.body, 0, "")
+            .Some((move out, .Nothing))
+        }
+        "GetGroupProperties" => {
+            out.sig = "a(ia{sv})"
+            let all = monitor.dbus.open_array(mut out.body, 8)
+            for item in MENU_ITEMS {
+                monitor.dbus.align(mut out.body, 8)
+                monitor.dbus.put_i32(mut out.body, item.0)
+                put_menu_props(mut out.body, item.0, item.1)
+            }
+            monitor.dbus.close_array(mut out.body, all)
+            .Some((move out, .Nothing))
+        }
+        "AboutToShow" => {
+            out.sig = "b"
+            monitor.dbus.put_bool(mut out.body, false)
+            .Some((move out, .Nothing))
+        }
+        "Event" => {
+            let id = r.i32()?
+            let what = r.text()?
+            .Some((move out, if what == "clicked" { ask_for(id) } else { .Nothing }))
+        }
+        _ => .None
+    }
+}

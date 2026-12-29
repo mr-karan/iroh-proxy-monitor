@@ -1,0 +1,146 @@
+/// A connection to the session bus.
+namespace monitor.dbus
+
+pub enum Lost { NoAddress, Refused, Closed, Garbled }
+
+pub linear struct Bus {
+    fd: std.os.Fd
+    inbox: std.bytes.Bytes
+    serial: u32 = 0
+}
+
+/// Longest a write may wait for the bus to make room.
+const WRITE_WAIT_MS: i32 = 2_000
+
+/// The socket path in a `unix:path=` address. Abstract sockets are not supported.
+pub fn socket_path(address: str) -> Option<str> {
+    for one in address.split(";") {
+        if !one.starts_with("unix:") { continue }
+        let params = one[5..].clone()
+        for part in params.split(",") {
+            if part.starts_with("path=") { return .Some(part[5..].clone()) }
+        }
+    }
+    .None
+}
+
+/// The user id as SASL EXTERNAL wants it: decimal digits, each written as hex.
+pub fn uid_hex(uid: u32) -> str {
+    let out = ""
+    let digits = "$uid"
+    for i in 0..digits.len() { out.push("3${digits.byte(i) - 48}") }
+    out
+}
+
+pub fn Bus.open(address: str) -> Bus needs { std.os.Libc } fails { Lost } {
+    let .Some(path) = socket_path(address) else { fail .NoAddress }
+    let fd = std.os.unix_connect_nonblocking(path) catch { std.os.Errno { .. } => fail .Refused }
+    let bus = Bus { fd: move fd, inbox: std.bytes.Bytes.new() }
+    errdefer bus_close(move bus)
+    let uid = std.os.current_euid() ?? 0
+    bus.write(std.bytes.of_str("\0AUTH EXTERNAL ${uid_hex(uid)}\r\n"))?
+    let answer = bus.auth_line()?
+    if !answer.starts_with("OK ") { fail .Refused }
+    bus.write(std.bytes.of_str("BEGIN\r\n"))?
+    let _ = bus.send(call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello"))?
+    bus
+}
+
+priv fn bus_close(move b: Bus) needs { std.os.Libc } { b.close() }
+
+pub fn Bus.close(move b: Bus) needs { std.os.Libc } {
+    let Bus { fd, .. } = move b
+    std.os.close_quiet(move fd)
+}
+
+priv fn Bus.auth_line(mut b: Bus) -> str needs { std.os.Libc } fails { Lost } {
+    for _ in 0..50u64 {
+        for i in 1..b.inbox.len() {
+            if b.inbox.byte(i - 1) == 13 && b.inbox.byte(i) == 10 {
+                let line = std.text.from_utf8_slice(b.inbox.view_range(0, i - 1)) catch {
+                    std.Malformed { .. } => fail .Garbled
+                }
+                b.inbox.consume(i + 1)
+                return line
+            }
+        }
+        b.fill(100)?
+    }
+    fail .Refused
+}
+
+/// Waits up to `wait_ms` for bytes, then reads everything there is.
+priv fn Bus.fill(mut b: Bus, wait_ms: i32) needs { std.os.Libc } fails { Lost } {
+    let ready = std.os.term_poll(b.fd.borrow().raw_fd(), std.os.POLLIN, wait_ms)
+    if ready <= 0 { return }
+    let chunk: [u8; 4096] = [0; 4096]
+    loop {
+        let n = std.os.recv(b.fd, mut chunk) catch {
+            std.os.Errno { code } => { if code == std.os.EAGAIN { break }; fail .Closed }
+        }
+        if n == 0 { fail .Closed }
+        b.inbox.push_bytes(chunk[0..n])
+    }
+}
+
+priv fn Bus.write(mut b: Bus, bytes: [u8]) needs { std.os.Libc } fails { Lost } {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let n = std.os.send(b.fd, bytes[at..]) catch {
+            std.os.Errno { code } => {
+                if code != std.os.EAGAIN { fail .Closed }
+                if std.os.term_poll(b.fd.borrow().raw_fd(), std.os.POLLOUT, WRITE_WAIT_MS) <= 0 { fail .Closed }
+                0
+            }
+        }
+        at += n
+    }
+}
+
+/// Sends `m` and returns the serial a reply will name.
+pub fn Bus.send(mut b: Bus, m: Out) -> u32 needs { std.os.Libc } fails { Lost } {
+    b.serial += 1
+    b.write(encode(m, b.serial).view_of())?
+    b.serial
+}
+
+/// The next message, waiting up to `wait_ms` for one.
+pub fn Bus.next(mut b: Bus, wait_ms: i32) -> Option<Msg> needs { std.os.Libc } fails { Lost } {
+    if take(mut b.inbox)? is .Some(m) { return .Some(move m) }
+    b.fill(wait_ms)?
+    take(mut b.inbox)?
+}
+
+priv fn take(mut inbox: std.bytes.Bytes) -> Option<Msg> fails { Lost } {
+    take_message(mut inbox) catch {
+        Bad.Truncated | Bad.BigEndian | Bad.TooLong | Bad.WrongType | Bad.NotText => fail .Garbled
+    }
+}
+
+/// Asks the bus to pass on one kind of signal.
+pub fn Bus.watch(mut b: Bus, rule: str) needs { std.os.Libc } fails { Lost } {
+    let m = call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch")
+    m.sig = "s"
+    put_str(mut m.body, rule)
+    let _ = b.send(m)?
+}
+
+/// Sends a call and waits for its answer, dropping other messages. Only for starting up.
+pub fn Bus.ask(mut b: Bus, m: Out) -> Msg needs { std.os.Libc } fails { Lost } {
+    let serial = b.send(m)?
+    for _ in 0..100u64 {
+        if b.next(100)? is .Some(got) && got.reply_to == serial { return got.clone() }
+    }
+    fail .Closed
+}
+
+/// Takes `name` on the bus. False when another program has it.
+pub fn Bus.claim(mut b: Bus, name: str) -> bool needs { std.os.Libc } fails { Lost } {
+    let m = call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName")
+    m.sig = "su"
+    put_str(mut m.body, name)
+    // 4: do not wait in line for it.
+    put_u32(mut m.body, 4)
+    let r = Reader.new(b.ask(m)?.body)
+    (r.u32() ?? 0) == 1
+}

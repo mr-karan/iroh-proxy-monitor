@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=iroh-proxy Monitor
+Comment=See whether the homelab connection is direct, on the relay or down
+Exec=iroh-proxy-monitor --open
+Icon=iroh-proxy-monitor
+Categories=Network;Monitor;

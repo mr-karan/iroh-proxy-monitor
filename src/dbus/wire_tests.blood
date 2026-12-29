@@ -1,0 +1,63 @@
+namespace monitor.dbus
+
+test "a call survives encoding and reading back" {
+    let out = call("org.example.Dest", "/org/example", "org.example.Iface", "Hello")
+    out.sig = "su"
+    put_str(mut out.body, "héllo")
+    put_u32(mut out.body, 42)
+    let inbox = encode(out, 7)
+    let .Some(m) = take_message(mut inbox)? else { assert false; return }
+    assert inbox.is_empty()
+    assert m.kind is .Call && m.serial == 7
+    assert m.path == "/org/example" && m.iface == "org.example.Iface" && m.member == "Hello"
+    assert m.sig == "su"
+    let r = Reader.new(m.body)
+    assert r.text()? == "héllo"
+    assert r.u32()? == 42
+}
+
+test "a message split across reads waits for the rest" {
+    let out = signal("/a", "b.c", "D")
+    put_str(mut out.body, "text")
+    out.sig = "s"
+    let whole = encode(out, 1)
+    for cut in 0..whole.len() {
+        let inbox = std.bytes.Bytes.new()
+        inbox.push_bytes(whole.view_range(0, cut))
+        assert take_message(mut inbox)? is .None
+        assert inbox.len() == cut
+        inbox.push_bytes(whole.view_range(cut, whole.len()))
+        assert take_message(mut inbox)? is .Some(_)
+    }
+}
+
+test "two messages in one read come out in order" {
+    let inbox = encode(signal("/a", "b.c", "First"), 1)
+    inbox.push_bytes(encode(signal("/a", "b.c", "Second"), 2).view_of())
+    let .Some(a) = take_message(mut inbox)? else { assert false; return }
+    let .Some(b) = take_message(mut inbox)? else { assert false; return }
+    assert a.member == "First" && b.member == "Second"
+}
+
+test "a huge length is refused before anything is allocated" {
+    let inbox = encode(signal("/a", "b.c", "D"), 1)
+    inbox.put_u32_le(4, 0xffff_ffff)
+    assert (try take_message(mut inbox)) is .Err(.TooLong)
+}
+
+test "a string that claims more bytes than there are is refused" {
+    let b = std.bytes.Bytes.new()
+    put_u32(mut b, 100)
+    b.push_str("short")
+    let r = Reader.new(b.view_of())
+    assert (try r.text()) is .Err(.Truncated)
+}
+
+test "random bytes never trap the reader" (seed: u64, mut t: std.Tape) {
+    let inbox = std.bytes.Bytes.new()
+    inbox.push_byte(0x6c)
+    let n = t.pick(200)
+    for _ in 0..n { inbox.push_byte(t.pick(256).to_u8()) }
+    let _ = try take_message(mut inbox)
+    assert true
+}
