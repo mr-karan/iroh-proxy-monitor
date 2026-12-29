@@ -1,6 +1,7 @@
 # iroh-proxy-monitor
 
-A COSMIC tray icon that shows whether the laptop reaches the homelab directly, over the relay, or not at all.
+A COSMIC tray icon for [iroh-proxy](https://github.com/mr-karan/iroh-proxy). It shows whether the laptop reaches
+the homelab directly, over the relay, or not at all.
 Written in [Blood](https://blood-lang.org).
 
 ![The dropdown stuck on the relay in dark mode, and direct in light mode](docs/screenshot.png)
