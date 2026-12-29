@@ -97,6 +97,7 @@ stdenvNoCC.mkDerivation {
 
   meta = {
     description = "Shows whether iroh-proxy is direct, on the relay or down";
+    license = lib.licenses.mit;
     mainProgram = "iroh-proxy-monitor";
     platforms = [ "x86_64-linux" ];
   };

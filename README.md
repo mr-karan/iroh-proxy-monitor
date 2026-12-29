@@ -43,3 +43,7 @@ blood build -o monitor
 | `src/tray`, `src/dbus` | The tray icon, its menu, and the D-Bus connection |
 
 COSMIC does not tell tray apps where their icon is, so the dropdown opens at the top right.
+
+## Licence
+
+[MIT](LICENSE)
