@@ -279,7 +279,7 @@ priv fn tab(mut v: ui.View<Tap>, label: str, m: Model, range: Range) {
         color: .Some(ink(if on { p.ink } else { p.soft }))
         font: ui.Font.sized(12.0, if on { SEMIBOLD } else { REGULAR }), text_align: .Some(.Center), radius: 8.0
     })
-    v.button_box(label, label, .Fixed { pt: 40.0 }, .Fixed { pt: 24.0 }, st, .Show(range))
+    v.button_box(label, label, .Fixed { pt: 48.0 }, .Fixed { pt: 24.0 }, st, .Show(range))
 }
 
 /// One legend entry, its mark as thick as in the strip.

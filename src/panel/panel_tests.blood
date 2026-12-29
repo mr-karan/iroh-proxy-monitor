@@ -11,6 +11,17 @@ test "theme colours are found by name and depth" {
     assert color("", ["base"], 0) is .None
 }
 
+const RON_V2: str = "(\n    base: \"#151A19FF\",\n    component: (\n        base: \"#ffffff80\",\n        on: \"#abcdef\",\n    ),\n    divider: \"teal\",\n    on: \"#12345\",\n    small: \"#1234567890\",\n)"
+
+test "colours in the newer hex format are read" {
+    assert color(RON_V2, ["base"], 0) == .Some(0x151a19)
+    assert color(RON_V2, ["component", "on"], 0) == .Some(0xabcdef)
+    assert color(RON_V2, ["component", "base"], 0x000000) == .Some(0x808080)
+    assert color(RON_V2, ["divider"], 0) is .None && color(RON_V2, ["on"], 0) is .None
+    assert color(RON_V2, ["small"], 0) is .None && color(RON_V2, ["missing"], 0) is .None
+    assert color("(base: \"", ["base"], 0) is .None
+}
+
 priv fn spell(at: i64, link: monitor.link.Link) -> monitor.link.Spell { monitor.link.Spell { at, link } }
 
 test "a short break still fills a column" {

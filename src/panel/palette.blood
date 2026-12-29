@@ -52,7 +52,7 @@ pub fn mix(under: u32, over: u32, t: f32) -> u32 {
     out
 }
 
-// Theme files are RON: `( base: ( red: 0.1, green: 0.1, blue: 0.1, alpha: 1.0, ), .. )`.
+// Theme files are RON. A colour is `base: "#1B1B1BFF"` in v2 and `base: ( red: 0.1, green: 0.1, blue: 0.1, alpha: 1.0, )` in v1.
 
 priv fn is_name(b: u8) -> bool { b == 0x5f || (b >= 0x61 && b <= 0x7a) || (b >= 0x30 && b <= 0x39) }
 
@@ -83,14 +83,41 @@ priv fn part(ron: str, from: u64, name: str) -> Option<f32> {
     if v >= 0.0 && v <= 1.0 { .Some(v.to_f32()) } else { .None }
 }
 
+priv fn hex_digit(b: u8) -> Option<u32> {
+    if b >= 0x30 && b <= 0x39 { return .Some((b - 0x30).to_u32()) }
+    if b >= 0x41 && b <= 0x46 { return .Some((b - 0x37).to_u32()) }
+    if b >= 0x61 && b <= 0x66 { return .Some((b - 0x57).to_u32()) }
+    .None
+}
+
+/// `#RRGGBB` or `#RRGGBBAA`, starting at the `#`.
+priv fn hex_color(ron: str, hash: u64, under: u32) -> Option<u32> {
+    let end = hash + 1
+    let value: u32 = 0
+    while end < ron.len() && ron.byte(end) != 0x22 {
+        if end - hash > 8 { return .None }
+        value = (value << 4) | hex_digit(ron.byte(end))?
+        end += 1
+    }
+    let digits = end - hash - 1
+    if digits == 6 { return .Some(value) }
+    if digits == 8 { return .Some(mix(under, value >> 8, (value & 0xff).to_f32() / 255.0)) }
+    .None
+}
+
 /// The colour at `path`, laid over `under` when it is see-through.
 pub fn color(ron: str, path: [str], under: u32) -> Option<u32> {
     let at = 0u64
-    for i in 0..path.len() + 1 {
+    for name in path {
         while at < ron.len() && ron.byte(at) != 0x28 { at += 1 }
-        at += 1
-        if i < path.len() { at = value_at(ron, at, path[i])? }
+        at = value_at(ron, at + 1, name)?
     }
+    while at < ron.len() && ron.byte(at) != 0x28 && ron.byte(at) != 0x22 { at += 1 }
+    if at + 1 >= ron.len() { return .None }
+    if ron.byte(at) == 0x22 {
+        return if ron.byte(at + 1) == 0x23 { hex_color(ron, at + 1, under) } else { .None }
+    }
+    at += 1
     let red = (part(ron, at, "red")? * 255.0 + 0.5).to_u32()
     let green = (part(ron, at, "green")? * 255.0 + 0.5).to_u32()
     let blue = (part(ron, at, "blue")? * 255.0 + 0.5).to_u32()
@@ -115,11 +142,21 @@ priv fn setting(dirs: [str], name: str) -> str needs { std.sys.Fs } {
     ""
 }
 
+priv fn is_dark(dirs: [str]) -> bool needs { std.sys.Fs } {
+    setting(dirs, "com.system76.CosmicTheme.Mode/v1/is_dark").trim() != "false"
+}
+
+/// The folder of the theme in use. COSMIC 1.12 moved to v2 and still ships its stock v1 beside it.
+priv fn theme_folder(dirs: [str], dark: bool) -> str needs { std.sys.Fs } {
+    let theme = if dark { "com.system76.CosmicTheme.Dark" } else { "com.system76.CosmicTheme.Light" }
+    if setting(dirs, "$theme/v2/background").is_empty() { "$theme/v1" } else { "$theme/v2" }
+}
+
 /// The desktop's current colours. Anything missing keeps COSMIC's stock colour.
 pub fn Palette.load(force_dark: Option<bool>) -> Palette needs { std.sys.Env, std.sys.Fs } {
     let dirs = folders()
-    let dark = force_dark ?? (setting(dirs, "com.system76.CosmicTheme.Mode/v1/is_dark").trim() != "false")
-    let theme = if dark { "com.system76.CosmicTheme.Dark/v1" } else { "com.system76.CosmicTheme.Light/v1" }
+    let dark = force_dark ?? is_dark(dirs)
+    let theme = theme_folder(dirs, dark)
     let p = Palette.stock(dark)
     let ground = setting(dirs, "$theme/background")
     p.back = color(ground, ["base"], 0) ?? p.back
@@ -139,8 +176,11 @@ pub fn Palette.load(force_dark: Option<bool>) -> Palette needs { std.sys.Env, st
     p.good = color(setting(dirs, "$theme/success"), ["base"], p.back) ?? p.good
     p.warn = color(setting(dirs, "$theme/warning"), ["base"], p.back) ?? p.warn
     p.bad = color(setting(dirs, "$theme/destructive"), ["base"], p.back) ?? p.bad
-    if !dark {
-        // COSMIC darkens these for text. As lines and bars they need more colour to tell apart.
+    // Themes tune these for text, some very close together. As lines and bars they need more colour to tell apart.
+    if dark {
+        p.warn = mix(p.warn, 0xffb938, 0.5)
+        p.bad = mix(p.bad, 0xff4040, 0.6)
+    } else {
         p.good = mix(p.good, 0x1fae4b, 0.5)
         p.warn = mix(p.warn, 0xffad00, 0.65)
         p.bad = mix(p.bad, 0xff3030, 0.5)
@@ -150,7 +190,11 @@ pub fn Palette.load(force_dark: Option<bool>) -> Palette needs { std.sys.Env, st
 
 /// The font the desktop uses for its own windows.
 pub fn font_family() -> str needs { std.sys.Env, std.sys.Fs } {
-    quoted(setting(folders(), "com.system76.CosmicTk/v1/interface_font"), "family") ?? "Open Sans"
+    let dirs = folders()
+    let theme = theme_folder(dirs, is_dark(dirs))
+    quoted(setting(dirs, "$theme/font"), "family")
+        ?? quoted(setting(dirs, "com.system76.CosmicTk/v1/interface_font"), "family")
+        ?? "Open Sans"
 }
 
 /// The text of `key: "text"` in a RON struct.
