@@ -3,6 +3,8 @@
 A COSMIC tray icon that shows whether the laptop reaches the homelab directly, over the relay, or not at all.
 Written in [Blood](https://blood-lang.org).
 
+![The dropdown stuck on the relay in dark mode, and direct in light mode](docs/screenshot.png)
+
 - **Icon:** a straight line is direct, a bent line is the relay, a cross is down. A red dot means stuck.
 - **Stuck:** more than a minute on the relay without a direct route. Reconnecting does not reset the minute,
   and time offline or asleep does not count. You get one notification each time.
